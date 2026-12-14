@@ -1,110 +1,124 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Error, Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
+use std::io::{BufReader, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
-use crate::storage::record::Record;
+use super::Storage;
 
+// Child module of file_storage: only FileStorage can see `Record`.
+// The file lives at storage/file_storage/record.rs.
+mod record;
+use record::Record;
+use crate::error::{BitcaskError, Result};
+
+/// An append-only log file plus an in-memory index of `key -> byte offset`.
+///
+/// * Writes always append a new record to the end of the file. Nothing is overwritten.
+/// * The index points at the *latest* record for each key.
+/// * Deletes append a tombstone and remove the key from the index.
+#[derive(Debug)]
 pub struct FileStorage {
+    path: PathBuf,
     file: File,
-    file_offset_map: HashMap<String, u64>,
+    index: HashMap<String, u64>,
 }
 
 impl FileStorage {
-    pub fn open(path: &str) -> Result<FileStorage, Error> {
-        let file_result = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(path);
+    /// Open (or create) the data file.
+    ///
+    /// `impl AsRef<Path>` means "anything that can be viewed as a path":
+    /// `&str`, `String`, `&Path`, `PathBuf`, ... Callers don't need to convert first.
+    ///
+    /// This is a plain associated function that returns `Result<Self>`, not a
+    /// constructor that throws. Rust has no constructors; `new`/`open` are just
+    /// naming conventions.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
 
-        match file_result {
-            Ok(file) => Ok(Self {
-                file,
-                file_offset_map: HashMap::new(),
-            }),
-            Err(err) => Err(err),
-        }
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true) // every write goes to the end, whatever the cursor position
+            .create(true)
+            .open(&path)
+            // Here we don't let `?` use the generic `From<io::Error>`. We use
+            // `map_err` to wrap the error ourselves, so the message includes the file path.
+            .map_err(|source| BitcaskError::Open { path: path.clone(), source })?;
+
+        Ok(Self { path, file, index: HashMap::new() })
     }
 
-    pub fn init(&self) {}
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 
-    pub fn upsert(&mut self, record: &Record) -> io::Result<()> {
-        let key = record.key.to_owned();
-        let offset = self.file.seek(io::SeekFrom::End(0))?;
-        let record = get_record_bytes(record);
+    /// Append a record and return the offset it was written at.
+    fn append(&mut self, record: &Record) -> Result<u64> {
+        let bytes = record.encode()?;
+        let offset = self.file.seek(SeekFrom::End(0))?;
+        self.file.write_all(&bytes)?;
+        // For real durability you'd call `self.file.sync_data()?` here (fsync).
+        // It is much slower, so real databases make it configurable.
+        Ok(offset)
+    }
 
-        self.file
-            .write_all_at(&record, offset)
-            .expect("Error Saving Value");
-        self.file_offset_map.insert(key, offset);
+    /// Read the record stored at `offset`.
+    fn read_at(&mut self, offset: u64) -> Result<Record> {
+        self.file.seek(SeekFrom::Start(offset))?;
+
+        // `BufReader` batches the many small `read_exact` calls into a few syscalls.
+        // `&self.file` works because `&File` itself implements `Read`.
+        let mut reader = BufReader::new(&self.file);
+
+        // `DecodeError` doesn't know *where* in the file it happened, so we wrap it
+        // with that context here.
+        Record::decode(&mut reader).map_err(|source| BitcaskError::Corrupted { offset, source })
+    }
+}
+
+impl Storage for FileStorage {
+    fn init(&mut self) -> Result<()> {
+        // TODO: rebuild `self.index` from the file:
+        //   seek to 0, then loop { offset = current position; Record::decode(..) }
+        //   Live      -> index.insert(key, offset)
+        //   Tombstone -> index.remove(key)
+        //   stop cleanly on UnexpectedEof at a record boundary.
+        // Until this is done, data written in an earlier run is in the file
+        // but can't be looked up.
         Ok(())
     }
 
-    pub fn get(&mut self, key: String) -> Option<Record> {
-        let does_exist = self.file_offset_map.contains_key(&key);
-        if !does_exist {
-            return None;
+    fn put(&mut self, key: String, value: String) -> Result<()> {
+        let record = Record::Live { key, value };
+        let offset = self.append(&record)?;
+
+        // `record` owns the key, so we move it out instead of cloning.
+        // Destructuring with `let ... else` handles the "can't happen" branch.
+        let Record::Live { key, .. } = record else { unreachable!() };
+        self.index.insert(key, offset);
+        Ok(())
+    }
+
+    fn get(&mut self, key: &str) -> Result<Option<String>> {
+        // `let ... else`: bind the value if the pattern matches, otherwise return early.
+        // `&offset` in the pattern copies the u64 out of the `&u64` that `get` returns.
+        let Some(&offset) = self.index.get(key) else {
+            return Ok(None);
+        };
+
+        match self.read_at(offset)? {
+            Record::Live { value, .. } => Ok(Some(value)),
+            // The index never points at tombstones, so this shouldn't happen. If it
+            // does, treating the key as missing is the safe answer.
+            Record::Tombstone { .. } => Ok(None),
         }
-
-        let offset = self.file_offset_map.get(&key)?;
-        self.get_record_at(*offset)
     }
 
-    fn get_record_at(&mut self, offset: u64) -> Option<Record> {
-        let mut is_deleted = [0u8; 1];
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .expect("Error reading");
-        self.file
-            .read_exact(&mut is_deleted)
-            .expect("Error reading");
-        let is_deleted = is_deleted[0] == 0x00;
-
-        let mut key_length = [0u8; 4];
-        self.file //no need to seek here since read_exact moves the pointer as well
-            .read_exact(&mut key_length)
-            .expect("Error reading");
-        let key_length = u32::from_be_bytes(key_length) as usize;
-
-        let mut key = vec![0u8; key_length];
-        self.file.read_exact(&mut key).expect("Error reading");
-        let key = String::from_utf8(key).expect("Error reading");
-
-        let mut value_length = [0u8; 4];
-        self.file
-            .read_exact(&mut value_length)
-            .expect("Error reading");
-        let value_length = u32::from_be_bytes(value_length) as usize;
-
-        let mut value = vec![0u8; value_length];
-        self.file.read_exact(&mut value).expect("Error reading");
-        let value = String::from_utf8(value).expect("Error reading");
-
-        Some(Record::new(key, value, is_deleted))
+    fn delete(&mut self, key: &str) -> Result<bool> {
+        if !self.index.contains_key(key) {
+            return Ok(false);
+        }
+        self.append(&Record::Tombstone { key: key.to_owned() })?;
+        self.index.remove(key);
+        Ok(true)
     }
-}
-
-// [is_deleted(1b)|key_length(4B)|key|val_len(4B)|val]
-fn get_record_bytes(record: &Record) -> Vec<u8> {
-    let mut bytes_vector: Vec<u8> = Vec::new();
-
-    if record.is_deleted {
-        bytes_vector.push(0x01);
-    } else {
-        bytes_vector.push(0x00);
-    }
-
-    add_string_to_byte_vec(&mut bytes_vector, &record.key);
-    add_string_to_byte_vec(&mut bytes_vector, &record.value);
-
-    bytes_vector
-}
-
-fn add_string_to_byte_vec(bytes_vec: &mut Vec<u8>, str_val: &str) {
-    let as_bytes = str_val.as_bytes();
-    let len = &(as_bytes.len() as u32).to_be_bytes();
-
-    bytes_vec.extend_from_slice(len);
-    bytes_vec.extend_from_slice(as_bytes);
 }
