@@ -1,6 +1,6 @@
 //! Command-line arguments for the server.
 
-use std::net::SocketAddr;
+use std::{error::Error, net::SocketAddr};
 
 /// Used when `--addr` is not given.
 const DEFAULT_ADDRESS: &str = "127.0.0.1:8080";
@@ -11,26 +11,31 @@ pub struct ServerArguments {
 }
 
 impl ServerArguments {
-    pub fn from_args(args: &[String]) -> Self {
-        let mut address = DEFAULT_ADDRESS.parse::<SocketAddr>().unwrap();
+    pub fn from_args(args: &[String]) -> Result<Self, Box<dyn Error>> {
+        // `expect` is fine here: we wrote this constant, so a failure is a bug in our code.
+        let mut address = DEFAULT_ADDRESS
+            .parse::<SocketAddr>()
+            .expect("DEFAULT_ADDRESS is a valid address");
 
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             match arg.as_str() {
                 "--addr" => {
-                    address = iter
+                    // User input: return an error instead of panicking.
+                    let value = iter
                         .next()
-                        .expect("Expected an Address to bind")
+                        .ok_or("--addr needs a value, e.g. 127.0.0.1:8080")?;
+                    address = value
                         .trim()
                         .parse::<SocketAddr>()
-                        .expect("Couldnt parse the Address");
+                        .map_err(|err| format!("invalid address '{value}': {err}"))?;
                 }
                 _ => {
-                    panic!("Unknown Argument");
+                    return Err(format!("unknown argument: {arg}").into());
                 }
             };
         }
-        Self { address }
+        Ok(Self { address })
     }
 
     pub fn address(&self) -> SocketAddr {

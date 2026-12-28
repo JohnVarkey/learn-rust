@@ -24,9 +24,12 @@
 mod request;
 mod response;
 mod server_arguments;
+mod status_code;
 
 use crate::server_arguments::ServerArguments;
+use crate::status_code::StatusCode;
 use crate::{request::Request, response::Response};
+use std::io::Write;
 use std::{
     error::Error,
     io::{self, BufRead, BufReader},
@@ -47,10 +50,11 @@ fn main() -> ExitCode {
 /// Parses the arguments, binds the listener, and serves connections one at a time.
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let server_args = ServerArguments::from_args(&args);
+    let server_args = ServerArguments::from_args(&args)?;
     let address = server_args.address();
 
-    let listener = TcpListener::bind(address).expect("Failed to Listen to {address}");
+    let listener =
+        TcpListener::bind(address).map_err(|err| format!("failed to bind {address}: {err}"))?;
     println!("Server is listening in at {address}");
 
     for conn_stream in listener.incoming() {
@@ -63,20 +67,24 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         };
         println!("Connection Established");
-        match handle_connection(&mut conn_stream) {
-            Ok(response) => {
-                println!("response {:?}", response);
-            }
-            Err(err) => {
-                eprintln!("Error Occured while processing the request \n\r {err}");
-            }
+        let response = match handle_connection(&mut conn_stream) {
+            Ok(response) => response,
+            Err(err) => Response::new(StatusCode::INTERNAL_SERVER_ERROR).with_body(err.to_string()),
+        };
+
+        // TODO 6: write the response (`stream` will need to be `mut`). Header lines end
+        //         in \r\n, and a blank line separates the headers from the body:
+        //         HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nHello, Rust!\n
+        println!("response {:?}", response.to_string());
+        if let Err(err) = conn_stream.write_all(&response.to_bytes()) {
+            eprintln!("failed to send response: {err}");
         }
     }
 
     Ok(())
 }
 
-fn handle_connection(stream: &mut TcpStream) -> Result<(), Box<dyn Error>> {
+fn handle_connection(stream: &mut TcpStream) -> Result<Response, Box<dyn Error>> {
     let br = BufReader::new(&mut *stream);
 
     // A blank line marks the end of the headers.
@@ -88,9 +96,5 @@ fn handle_connection(stream: &mut TcpStream) -> Result<(), Box<dyn Error>> {
     let request = Request::parse(&lines)?;
     println!("{} {}", request.method(), request.route());
 
-    // TODO 6: write the response (`stream` will need to be `mut`). Header lines end
-    //         in \r\n, and a blank line separates the headers from the body:
-    //         HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nHello, Rust!\n
-
-    Ok(())
+    Ok(Response::new(StatusCode::OK).with_body("Hello, Rust"))
 }
