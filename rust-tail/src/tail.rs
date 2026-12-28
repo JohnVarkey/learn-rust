@@ -30,7 +30,7 @@ fn follow(br: &mut BufReader<File>) -> Result<(), Box<dyn Error>> {
         sleep(Duration::from_millis(500));
         let new_length = br.get_ref().metadata()?.len();
 
-        if (current_position == new_length) {
+        if current_position == new_length {
             continue;
         }
 
