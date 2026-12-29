@@ -24,4 +24,9 @@ impl StatusCode {
         code: 500,
         reason: "Internal Server Error",
     };
+
+    pub const NOT_FOUND: Self = Self {
+        code: 404,
+        reason: "Not Found",
+    };
 }
