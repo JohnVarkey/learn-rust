@@ -1,4 +1,4 @@
-use crate::status_code::StatusCode;
+use crate::server::status_code::StatusCode;
 
 #[derive(Debug)]
 pub struct Response {
